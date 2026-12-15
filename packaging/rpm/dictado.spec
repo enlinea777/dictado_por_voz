@@ -1,5 +1,5 @@
 Name:           dictado
-Version:        1.1.0
+Version:        1.1.1
 Release:        1%{?dist}
 Summary:        Widget flotante de dictado por voz
 License:        GPL-3.0-or-later
@@ -69,6 +69,8 @@ fi
 %{_datadir}/icons/hicolor/128x128/apps/dictado.png
 
 %changelog
+* Mon Dec 14 2026 enlinea777 <enlinea777@gmail.com> - 1.1.1-1
+- Icono de bandeja nativo StatusNotifierItem/DBusMenu en Linux (KDE Plasma/Wayland)
 * Wed Oct 21 2026 enlinea777 <enlinea777@gmail.com> - 1.1.0-1
 - Soporte Wayland (portal GlobalShortcuts y envío por teclado virtual)
 - Ventana que crece con el texto y botones anclados abajo

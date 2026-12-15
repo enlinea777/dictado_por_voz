@@ -25,6 +25,11 @@
     <category>Accessibility</category>
   </categories>
   <releases>
+    <release version="1.1.1" date="2026-12-14">
+      <description>
+        <p>Icono de bandeja nativo StatusNotifierItem/DBusMenu en Linux (KDE Plasma/Wayland).</p>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-10-21">
       <description>
         <p>Soporte Wayland (portal GlobalShortcuts y envío por teclado).</p>

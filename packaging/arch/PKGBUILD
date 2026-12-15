@@ -1,6 +1,6 @@
 # Maintainer: enlinea777 <enlinea777@gmail.com>
 pkgname=dictado
-pkgver=1.1.0
+pkgver=1.1.1
 pkgrel=1
 pkgdesc="Widget flotante de dictado por voz (Vosk + WebSocket)"
 arch=('any')

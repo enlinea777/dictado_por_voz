@@ -1,9 +1,9 @@
 ; Instalador de Dictado por Voz para Windows (Inno Setup)
-; Se compila con:  iscc /DMyAppVersion=1.1.0 packaging\windows\dictado.iss
+; Se compila con:  iscc /DMyAppVersion=1.1.1 packaging\windows\dictado.iss
 ; Requiere tener Dictado.exe y dictado.ico en esta carpeta (los copia el CI).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.0"
+  #define MyAppVersion "1.1.1"
 #endif
 
 #define MyAppName "Dictado por Voz"

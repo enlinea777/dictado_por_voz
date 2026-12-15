@@ -100,7 +100,7 @@ cd vosk-dictado
 ./build-deb.sh
 
 # 2. Instalar
-sudo dpkg -i deb-build/dictado_1.1.0_all.deb
+sudo dpkg -i deb-build/dictado_1.1.1_all.deb
 sudo apt-get install -f   # instala dependencias del sistema si faltan
 
 # 3. Ejecutar
@@ -125,7 +125,7 @@ En Windows la app usa la API nativa:
 | Atajo global | portal GlobalShortcuts / XGrabKey | hook de teclado (`pynput`) | `pynput` |
 | Enviar texto | teclado virtual `uinput` | `SendInput` (`KEYEVENTF_UNICODE`) | portapapeles + `Cmd+V` |
 | Pegar (modo alternativo) | `wl-copy` + `shift+insert` | portapapeles + `Ctrl+V` | portapapeles + `Cmd+V` |
-| Bandeja del sistema | AppIndicator | bandeja nativa (`pystray`) | barra de menús (`pystray`) |
+| Bandeja del sistema | StatusNotifierItem + DBusMenu (D-Bus nativo, KDE/Wayland) | bandeja nativa (`pystray`) | barra de menús (`pystray`) |
 | Configuración/log | `~/.config/vosk-dictado/` | `%APPDATA%\vosk-dictado\` | `~/Library/Application Support/vosk-dictado/` |
 
 El texto se escribe carácter a carácter con `SendInput` Unicode, así que las
@@ -393,8 +393,8 @@ vosk-dictado/
 ### Publicar una release
 
 ```bash
-git tag v1.1.0
-git push origin v1.1.0
+git tag v1.1.1
+git push origin v1.1.1
 ```
 
 GitHub Actions construye los paquetes en entornos limpios: `.deb`
@@ -423,7 +423,7 @@ release junto con `dictado-portable.sh`. También se puede lanzar a mano desde
 | Wayland: `Ctrl+C` no copia dentro del widget | ventana sin bordes = sin foco de teclado | usar el botón Copiar, clic derecho o `Ctrl+Alt+C` |
 | La ventana crece y los botones se ven | corregido: la ventana crece y las barras quedan ancladas abajo | — |
 | Tras actualizar Python (`3.12` → `3.14`) la app no arranca | venv de la versión anterior | `./install.sh` (recrea el venv); en el `.deb`, `sudo apt install --reinstall dictado` |
-| Icono en bandeja no aparece | GNOME sin extensión AppIndicator | Instalar "AppIndicator and KStatusNotifierItem Support" |
+| Icono en bandeja no aparece | GNOME sin extensión AppIndicator, o icono oculto en la bandeja de KDE | En GNOME instalar "AppIndicator and KStatusNotifierItem Support"; en KDE revisar *Mostrar iconos ocultos* y que `org.kde.StatusNotifierWatcher` esté activo (ver `dictado.log`) |
 
 Los logs detallados están en `~/.config/vosk-dictado/dictado.log`.
 

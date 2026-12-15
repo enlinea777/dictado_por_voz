@@ -11,7 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 NAME="dictado"
-VERSION="${VERSION:-1.1.0}"
+VERSION="${VERSION:-1.1.1}"
 ARCH="all"
 PKG_DIR="deb-build/${NAME}_${VERSION}_${ARCH}"
 

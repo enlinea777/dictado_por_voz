@@ -16,6 +16,7 @@ Requisitos del sistema:
 Atajo por defecto: Ctrl+Space (configurable en ⚙)
 """
 
+import asyncio
 import configparser
 import json
 import logging
@@ -35,7 +36,6 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 import pyperclip
-import pystray
 import sounddevice as sd
 import tkinter as tk
 import websocket
@@ -52,6 +52,7 @@ except Exception:                                    # pragma: no cover
 
 IS_WINDOWS = sys.platform == "win32"
 IS_MACOS = sys.platform == "darwin"
+IS_LINUX = sys.platform.startswith("linux")
 
 # pynput se importa bajo demanda: al importarlo abre una conexión X y en
 # sesiones Wayland sin Xauthority válido aborta el arranque de la app.
@@ -802,6 +803,471 @@ def _setup_logging() -> None:
 
 _setup_logging()
 log = logging.getLogger("dictado")
+
+
+# ── Bandeja del sistema en Linux: StatusNotifierItem + DBusMenu ─────
+#
+# KDE Plasma (y GNOME con la extensión AppIndicator/KStatusNotifierItem)
+# muestran los iconos de bandeja publicados como StatusNotifierItem por
+# D-Bus. El backend XEmbed de pystray no se ve en KDE (y en Wayland ni
+# siquiera existe embebido X). Se implementa directamente con dbus-fast,
+# que ya es dependencia de Linux, sin necesitar PyGObject ni
+# libayatana-appindicator dentro del venv.
+
+if IS_LINUX:
+    from dbus_fast import (
+        BusType, Message, MessageType, PropertyAccess, RequestNameReply,
+        Variant,
+    )
+    from dbus_fast.aio import MessageBus
+    from dbus_fast.service import (
+        ServiceInterface, dbus_method, dbus_property, dbus_signal,
+    )
+
+    def _image_to_sni_pixmap(image):
+        """Convierte una imagen PIL en el formato IconPixmap de SNI.
+
+        Cada píxel se envía como ARGB32 en orden de red (A, R, G, B), tal
+        como exige la especificación StatusNotifierItem.
+        """
+        img = image.convert("RGBA")
+        width, height = img.size
+        red, green, blue, alpha = img.split()
+        data = Image.merge("RGBA", (alpha, red, green, blue)).tobytes()
+        return [(width, height, data)]
+
+    class _StatusNotifierItemService(ServiceInterface):
+        """Interfaz org.kde.StatusNotifierItem del icono de bandeja."""
+
+        def __init__(self, tray):
+            super().__init__("org.kde.StatusNotifierItem")
+            self._tray = tray
+
+        @dbus_property(access=PropertyAccess.READ)
+        def Category(self) -> "s":
+            return "ApplicationStatus"
+
+        @dbus_property(access=PropertyAccess.READ)
+        def Id(self) -> "s":
+            return self._tray._icon_id
+
+        @dbus_property(access=PropertyAccess.READ)
+        def Title(self) -> "s":
+            return self._tray._title
+
+        @dbus_property(access=PropertyAccess.READ)
+        def Status(self) -> "s":
+            return self._tray._status
+
+        @dbus_property(access=PropertyAccess.READ)
+        def WindowId(self) -> "i":
+            return 0
+
+        @dbus_property(access=PropertyAccess.READ)
+        def IconThemePath(self) -> "s":
+            return ""
+
+        @dbus_property(access=PropertyAccess.READ)
+        def Menu(self) -> "o":
+            return self._tray._MENU_PATH
+
+        @dbus_property(access=PropertyAccess.READ)
+        def ItemIsMenu(self) -> "b":
+            return False
+
+        @dbus_property(access=PropertyAccess.READ)
+        def IconName(self) -> "s":
+            return ""
+
+        @dbus_property(access=PropertyAccess.READ)
+        def IconPixmap(self) -> "a(iiay)":
+            return self._tray._icon_pixmap
+
+        @dbus_property(access=PropertyAccess.READ)
+        def OverlayIconName(self) -> "s":
+            return ""
+
+        @dbus_property(access=PropertyAccess.READ)
+        def OverlayIconPixmap(self) -> "a(iiay)":
+            return []
+
+        @dbus_property(access=PropertyAccess.READ)
+        def AttentionIconName(self) -> "s":
+            return ""
+
+        @dbus_property(access=PropertyAccess.READ)
+        def AttentionIconPixmap(self) -> "a(iiay)":
+            return []
+
+        @dbus_property(access=PropertyAccess.READ)
+        def AttentionMovieName(self) -> "s":
+            return ""
+
+        @dbus_property(access=PropertyAccess.READ)
+        def ToolTip(self) -> "(sa(iiay)ss)":
+            return ("", [], self._tray._title, self._tray._tooltip)
+
+        @dbus_method()
+        def ContextMenu(self, x: "i", y: "i") -> "":
+            pass
+
+        @dbus_method()
+        def Activate(self, x: "i", y: "i") -> "":
+            self._tray._activate()
+
+        @dbus_method()
+        def SecondaryActivate(self, x: "i", y: "i") -> "":
+            pass
+
+        @dbus_method()
+        def Scroll(self, delta: "i", orientation: "s") -> "":
+            pass
+
+        @dbus_method()
+        def ProvideXdgActivationToken(self, token: "s") -> "":
+            pass
+
+        @dbus_signal()
+        def NewTitle(self) -> "":
+            pass
+
+        @dbus_signal()
+        def NewIcon(self) -> "":
+            pass
+
+        @dbus_signal()
+        def NewAttentionIcon(self) -> "":
+            pass
+
+        @dbus_signal()
+        def NewOverlayIcon(self) -> "":
+            pass
+
+        @dbus_signal()
+        def NewMenu(self) -> "":
+            pass
+
+        @dbus_signal()
+        def NewToolTip(self) -> "":
+            pass
+
+        @dbus_signal()
+        def NewStatus(self, status: "s") -> "":
+            pass
+
+    class _StatusNotifierMenuService(ServiceInterface):
+        """Interfaz com.canonical.dbusmenu para el menú contextual."""
+
+        def __init__(self, menu_items):
+            super().__init__("com.canonical.dbusmenu")
+            self._items = {
+                0: {"children-display": Variant("s", "submenu")},
+            }
+            self._children = {0: []}
+            self._callbacks = {}
+            next_id = 1
+            for entry in menu_items:
+                item_id = next_id
+                next_id += 1
+                if entry is None:
+                    self._items[item_id] = {
+                        "type": Variant("s", "separator"),
+                        "visible": Variant("b", True),
+                    }
+                else:
+                    label, callback = entry
+                    self._items[item_id] = {
+                        "label": Variant("s", label),
+                        "enabled": Variant("b", True),
+                        "visible": Variant("b", True),
+                    }
+                    self._callbacks[item_id] = callback
+                self._children[item_id] = []
+                self._children[0].append(item_id)
+            self._revision = 1
+
+        @dbus_property(access=PropertyAccess.READ)
+        def Version(self) -> "u":
+            return 3
+
+        @dbus_property(access=PropertyAccess.READ)
+        def TextDirection(self) -> "s":
+            return "ltr"
+
+        @dbus_property(access=PropertyAccess.READ)
+        def Status(self) -> "s":
+            return "normal"
+
+        @dbus_property(access=PropertyAccess.READ)
+        def IconThemePath(self) -> "as":
+            return []
+
+        def _filter_props(self, item_id, property_names):
+            props = self._items.get(item_id, {})
+            if property_names:
+                props = {k: v for k, v in props.items()
+                         if k in property_names}
+            return props
+
+        def _layout_item(self, item_id, depth, property_names):
+            props = self._filter_props(item_id, property_names)
+            children = []
+            if depth != 0:
+                child_depth = -1 if depth < 0 else depth - 1
+                for child_id in self._children.get(item_id, []):
+                    children.append(Variant(
+                        "(ia{sv}av)",
+                        self._layout_item(child_id, child_depth,
+                                          property_names),
+                    ))
+            return (item_id, props, children)
+
+        @dbus_method()
+        def GetLayout(self, parentId: "i", recursionDepth: "i",
+                      propertyNames: "as") -> "u(ia{sv}av)":
+            layout = self._layout_item(parentId, recursionDepth, propertyNames)
+            return (self._revision, layout)
+
+        @dbus_method()
+        def GetGroupProperties(self, ids: "ai",
+                               propertyNames: "as") -> "a(ia{sv})":
+            requested = ids if ids else list(self._items)
+            return [(item_id, self._filter_props(item_id, propertyNames))
+                    for item_id in requested]
+
+        @dbus_method()
+        def GetProperty(self, id: "i", name: "s") -> "v":
+            props = self._items.get(id, {})
+            if name in props:
+                return props[name]
+            return Variant("s", "")
+
+        @dbus_method()
+        def Event(self, id: "i", eventId: "s", data: "v",
+                  timestamp: "u") -> "":
+            if eventId == "clicked":
+                callback = self._callbacks.get(id)
+                if callback:
+                    try:
+                        callback()
+                    except Exception as exc:
+                        log.warning("Error en el menú de bandeja: %s", exc)
+
+        @dbus_method()
+        def EventGroup(self, events: "a(isvu)") -> "ai":
+            for item_id, event_id, _data, _timestamp in events:
+                if event_id == "clicked":
+                    callback = self._callbacks.get(item_id)
+                    if callback:
+                        try:
+                            callback()
+                        except Exception as exc:
+                            log.warning("Error en el menú de bandeja: %s", exc)
+            return []
+
+        @dbus_method()
+        def AboutToShow(self, id: "i") -> "b":
+            return False
+
+        @dbus_method()
+        def AboutToShowGroup(self, ids: "ai") -> "aiai":
+            return ([], [])
+
+        @dbus_signal()
+        def ItemsPropertiesUpdated(self, updatedProps: "a(ia{sv})",
+                                   removedProps: "a(ias)") -> "":
+            pass
+
+        @dbus_signal()
+        def LayoutUpdated(self, revision: "u", parent: "i") -> "":
+            pass
+
+        @dbus_signal()
+        def ItemActivationRequested(self, id: "i", timestamp: "u") -> "":
+            pass
+
+    class _StatusNotifierTray:
+        """Icono de bandeja SNI con bucle D-Bus propio en un hilo."""
+
+        _SNI_PATH = "/StatusNotifierItem"
+        _MENU_PATH = "/MenuBar"
+        _WATCHER_PATH = "/StatusNotifierWatcher"
+
+        def __init__(self, icon_id, title, tooltip, image, on_activate,
+                     menu_items):
+            self._icon_id = icon_id
+            self._title = title
+            self._tooltip = tooltip
+            self._on_activate = on_activate
+            self._menu_items = list(menu_items)
+            self._icon_image = image
+            self._icon_pixmap = _image_to_sni_pixmap(image)
+            self._status = "Active"
+            self._loop = None
+            self._thread = None
+            self._bus = None
+            self._sni = None
+            self._menu = None
+            self._service_name = ""
+            self._closing = False
+
+        @property
+        def icon(self):
+            return self._icon_image
+
+        @icon.setter
+        def icon(self, image):
+            self._icon_image = image
+            self._icon_pixmap = _image_to_sni_pixmap(image)
+            loop = self._loop
+            if loop and not self._closing:
+                try:
+                    loop.call_soon_threadsafe(self._notify_icon_changed)
+                except RuntimeError:
+                    pass
+
+        def _notify_icon_changed(self):
+            if self._closing or not self._sni:
+                return
+            try:
+                self._sni.NewIcon()
+                self._sni.NewToolTip()
+            except Exception:
+                pass
+
+        def _activate(self):
+            try:
+                self._on_activate()
+            except Exception as exc:
+                log.warning("Error en la activación de bandeja: %s", exc)
+
+        def start(self):
+            if self._thread and self._thread.is_alive():
+                return
+            self._closing = False
+            self._thread = threading.Thread(
+                target=self._run_thread, daemon=True, name="tray-sni")
+            self._thread.start()
+
+        def stop(self):
+            self._closing = True
+            loop = self._loop
+            if loop and loop.is_running():
+                try:
+                    loop.call_soon_threadsafe(self._start_shutdown)
+                except RuntimeError:
+                    pass
+            thread = self._thread
+            if (thread and thread.is_alive()
+                    and threading.current_thread() is not thread):
+                thread.join(timeout=1.0)
+
+        def _run_thread(self):
+            loop = asyncio.new_event_loop()
+            self._loop = loop
+            asyncio.set_event_loop(loop)
+            try:
+                loop.run_until_complete(self._setup())
+                if not self._closing:
+                    loop.run_forever()
+            except Exception as exc:
+                log.warning("Bandeja SNI no disponible: %s", exc)
+            finally:
+                self._closing = True
+                if self._bus:
+                    try:
+                        self._bus.disconnect()
+                    except Exception:
+                        pass
+                    self._bus = None
+                try:
+                    pending = [t for t in asyncio.all_tasks(loop)
+                               if not t.done()]
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        loop.run_until_complete(
+                            asyncio.gather(*pending, return_exceptions=True))
+                except Exception:
+                    pass
+                try:
+                    loop.close()
+                except Exception:
+                    pass
+                self._loop = None
+
+        async def _setup(self):
+            bus = await MessageBus(bus_type=BusType.SESSION).connect()
+            self._bus = bus
+            self._sni = _StatusNotifierItemService(self)
+            self._menu = _StatusNotifierMenuService(self._menu_items)
+            bus.export(self._SNI_PATH, self._sni)
+            bus.export(self._MENU_PATH, self._menu)
+            for instance in range(1, 10):
+                name = (f"org.kde.StatusNotifierItem-"
+                        f"{os.getpid()}-{instance}")
+                reply = await bus.request_name(name)
+                if reply in (RequestNameReply.PRIMARY_OWNER,
+                             RequestNameReply.ALREADY_OWNER):
+                    self._service_name = name
+                    break
+            if not self._service_name:
+                raise RuntimeError("no se pudo reservar un nombre D-Bus")
+            await self._register_watcher(bus)
+            log.info("Icono de bandeja SNI registrado (%s)",
+                     self._service_name)
+
+        async def _register_watcher(self, bus):
+            last_error = None
+            for watcher in ("org.kde.StatusNotifierWatcher",
+                            "org.freedesktop.StatusNotifierWatcher"):
+                try:
+                    reply = await bus.call(Message(
+                        destination=watcher,
+                        path=self._WATCHER_PATH,
+                        interface=watcher,
+                        member="RegisterStatusNotifierItem",
+                        signature="s",
+                        body=[self._service_name],
+                    ))
+                    if reply.message_type == MessageType.ERROR:
+                        detail = reply.body[0] if reply.body else "error D-Bus"
+                        raise RuntimeError(str(detail))
+                    if reply.message_type != MessageType.METHOD_RETURN:
+                        raise RuntimeError("respuesta D-Bus inesperada")
+                    return
+                except Exception as exc:
+                    last_error = exc
+                    log.debug("StatusNotifierWatcher %s no disponible: %s",
+                              watcher, exc)
+            raise RuntimeError(
+                f"no hay StatusNotifierWatcher en la sesión ({last_error})")
+
+        def _start_shutdown(self):
+            loop = self._loop
+            if not loop:
+                return
+            try:
+                loop.create_task(self._shutdown_async())
+            except Exception:
+                pass
+
+        async def _shutdown_async(self):
+            try:
+                self._status = "Passive"
+                if self._sni:
+                    self._sni.NewStatus("Passive")
+                await asyncio.sleep(0.05)
+            except Exception:
+                pass
+            if self._bus:
+                try:
+                    self._bus.disconnect()
+                except Exception:
+                    pass
+                self._bus = None
+            if self._loop:
+                self._loop.stop()
 
 
 # ── Aplicación ─────────────────────────────────────────────────────
@@ -2177,17 +2643,46 @@ class DictadoApp:
             log.warning("Bandeja del sistema no disponible: %s", exc)
 
     def _start_tray_impl(self) -> None:
-        def on_show(icon, item):
+        if IS_LINUX:
+            def on_activate():
+                self._ui_queue.put(("show", None))
+
+            def on_show():
+                self._ui_queue.put(("show", None))
+
+            def on_quit():
+                self._ui_queue.put(("quit", None))
+
+            icon = _StatusNotifierTray(
+                "dictado",
+                "Dictado por voz",
+                "Widget de dictado por voz",
+                self._make_tray_icon_image(False),
+                on_activate,
+                [
+                    ("Mostrar / Ocultar", on_show),
+                    None,
+                    ("Salir", on_quit),
+                ],
+            )
+            self._tray_icon = icon
+            icon.start()
+            return
+
+        # Windows y macOS usan la bandeja nativa de pystray.
+        import pystray
+
+        def pystray_show(icon, item):
             self._ui_queue.put(("show", None))
 
-        def on_quit(icon, item):
+        def pystray_quit(icon, item):
             icon.stop()
             self._ui_queue.put(("quit", None))
 
         menu = pystray.Menu(
-            pystray.MenuItem("Mostrar / Ocultar", on_show, default=True),
+            pystray.MenuItem("Mostrar / Ocultar", pystray_show, default=True),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Salir", on_quit),
+            pystray.MenuItem("Salir", pystray_quit),
         )
         img = self._make_tray_icon_image(False)
         icon = pystray.Icon(
